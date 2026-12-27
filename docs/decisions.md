@@ -208,3 +208,189 @@ These choices predate this log. Each needs a proper entry with options and reaso
 **Decision:** Document it in the README (`docker compose down -v` to reset), and don't add tooling to rotate passwords.
 
 **Why:** The data is disposable simulation output, so wiping the volume is the simplest correct fix. Real credential rotation (`ALTER ROLE` plus a secrets manager) belongs to the AWS phase, if anywhere.
+
+---
+
+## D-020 · Headings use the compass convention (0° = north, clockwise)
+*2026-12-26 · Interface · Task 2*
+
+**Context:** The spec never defines what a heading of 0° means. Its own example (a truth target with `heading: 90, speed: 12`, next to a track with `vy: 12`) implies the math convention: 0° = east, counterclockwise.
+
+**Options:** the math convention (`vx = s·cos h`, `vy = s·sin h`, matching the spec's example) or the compass convention (`vx = s·sin h`, `vy = s·cos h`, how navigation and operators read headings).
+
+**Decision:** Compass. 0° = north (+y), 90° = east (+x), angles in degrees in [0, 360). The spec's example values are illustrative only and don't define the convention.
+
+**Why:** The map client is an operator's view, and operators read 090 as east. Using that convention in the interface from the start avoids converting at the UI boundary, where off-by-90° bugs hide. The cost is that the trig is "swapped" from the textbook form, which every service must get right, so tests in each service pin it down.
+
+**Consequence:** Bouncing off a left or right edge maps heading h → 360 − h. Bouncing off a top or bottom edge maps h → 180 − h, normalized into [0, 360).
+
+---
+
+## D-021 · world-sim structure: pure simulation package, thin main
+*2026-12-26 · Design · Task 2*
+
+**Decision:** All movement logic lives in `internal/sim`, with no NATS, no clock and no global randomness. The random generator and the time step are passed in. `main.go` only wires config, NATS, the ticker and logging. Config parsing takes a `getenv` function, so tests can supply fake environments.
+
+**Why:** It keeps the logic deterministic and unit-testable without a broker or sleeps. It's the same "functional core, imperative shell" split the correlation code will want. Go's `internal/` directory also stops other modules from importing these packages.
+
+---
+
+## D-022 · Target motion model
+*2026-12-26 · Simulation · Task 2*
+
+**Decision:** Fixed speed per target, drawn from 5–20 m/s. Each tick a target turns with probability 0.1, by a uniform ±45°; otherwise it holds its heading. Targets bounce off map edges by mirror reflection.
+
+**Options considered:** a small random heading change every tick (a smooth random walk), or occasional discrete turns.
+
+**Why:** Discrete turns produce straight legs with clear maneuvers. That makes it visible on the map whether fusion's constant-velocity prediction keeps up, and turns are exactly where it should briefly lose a track. A constant random wobble would hide that.
+
+---
+
+## D-023 · Test stubs return zero values instead of panicking
+*2026-12-26 · Testing · Task 2*
+
+**Context:** Before implementation, the tester adds stub functions so the tests compile.
+
+**Decision:** Stubs return zero values (`Target{}`, `0`, `Config{}, nil`) instead of calling `panic("not implemented")`.
+
+**Why:** In Go, one panic in a test stops the whole package's test binary, so only the first failing test would report. With zero values every test reports its own failure, which shows the full list of missing behaviors. The cost is that a test can pass by accident when the zero value happens to be correct. Two do here, and both are noted.
+
+---
+
+## D-024 · NormalizeHeading must never return 360
+*2026-12-26 · Simulation · Task 2 (found by tester)*
+
+**Context:** The common `math.Mod(h, 360) + 360` approach returns exactly 360.0 for tiny negative inputs like −1e-14, because of floating-point rounding. A turn in Step can produce such a value.
+
+**Decision:** "[0, 360)" is strict. The implementation needs a final guard that maps 360 to 0, and a test pins this down.
+
+**Why:** A heading of exactly 360 would pass most checks but break equality and binning logic downstream. That's the kind of float edge case that only shows up after hours of running.
+
+---
+
+## D-025 · Numeric config must be finite
+*2026-12-26 · Config · Task 2 (found by tester)*
+
+**Decision:** `MAP_SIZE_M` rejects `NaN` and `Inf`, which Go's `strconv.ParseFloat` otherwise accepts.
+
+**Why:** A check written as `v <= 0` lets NaN through, because every comparison with NaN is false. Inf would break the simulation silently. Rejecting both at startup fits the fail-fast rule (D-016).
+
+---
+
+## D-026 · Empty lists serialize as `[]`, never `null`
+*2026-12-26 · Interface · Task 2*
+
+**Context:** Go's `encoding/json` writes a nil slice as `null`. So a sensor with nothing in range, or a world with no targets, could send `"detections": null` in one message and `"detections": []` in another.
+
+**Decision:** Every list field in every service's messages is always a JSON array, `[]` when empty. Each service's message tests pin this down.
+
+**Why:** Consumers shouldn't have to handle two shapes for "nothing". In TypeScript, `null.forEach` throws. In Java, Jackson would hand the fusion service a null list and invite a NullPointerException. Fixing it at the producer is one line, and it makes the contract unambiguous.
+
+---
+
+## D-027 · A failed publish is folded into the tick's log line
+*2026-12-26 · Logging · Task 2 (developer)*
+
+**Context:** The brief asked for exactly one JSON log line per tick, and also for publish errors to be logged at warn level. Following both literally would give two lines on a failed tick.
+
+**Decision:** On a failed publish, the tick line itself is logged at WARN with an `err` field.
+
+**Why:** Phase 3 metrics will count on exactly one line per tick, so that rule wins. The error still isn't lost.
+
+---
+
+## D-028 · Graceful shutdown drains NATS and waits for the drain to finish
+*2026-12-26 · Runtime · Task 2 (developer)*
+
+**Decision:** On SIGTERM, `world-sim` stops the ticker and calls `nc.Drain()`. It then waits for the connection's closed event before exiting. A disconnect with a nil error, which is our own close, isn't logged as a warning.
+
+**Why:** `Drain()` returns immediately and flushes in the background, so exiting straight away could lose buffered messages. The NATS client caps the flush at 5 seconds, inside Docker's default 10-second stop grace period. Not logging our own close avoids a false warning on every shutdown.
+
+---
+
+## D-029 · NATS client starts and keeps running without a broker
+*2026-12-26 · Runtime · Task 2*
+
+**Decision:** The NATS client is set to retry when the first connection fails, to reconnect forever with a 1-second wait, and to buffer publishes while disconnected.
+
+**Why:** In Compose and later in Kubernetes, startup order isn't guaranteed and the broker can restart. A service that crashes when NATS blips creates restart storms. Buffering means a short outage costs nothing. Phase 2 will add deliberate loss handling on top of this, at the edges, not in the client.
+
+---
+
+## D-030 · Container image: static binary on `scratch`, non-root
+*2026-12-26 · Infra · Task 2*
+
+**Options:** `alpine` (about 8 MB, has a shell), `distroless/static` (CA certificates, user database), or `scratch` (empty).
+
+**Decision:** A multi-stage build: compile on `golang:1.27.5-alpine` with `CGO_ENABLED=0`, then copy only the binary into `scratch` and run as UID 65534. The image is about 10 MB.
+
+**Why:** Without C linking the binary needs no libc, so the image contains nothing to patch or exploit beyond our own code. The trade-off is no shell for `docker exec` debugging and no CA certificates. That's fine for plain-TCP NATS, but it would need revisiting for TLS to AWS services in Phase 4.
+
+---
+
+## D-031 · Config cross-checks: tick bounds, and a tick can't cross the map
+*2026-12-26 · Config · Task 2 (QA finding)*
+
+**Context:** QA found two ways a valid-looking config broke `world-sim`. A huge `TICK_MS` overflowed `time.Duration` and panicked. A tiny `MAP_SIZE_M` let a target move further than the whole map in one tick, so the single mirror reflection left it outside the map.
+
+**Decision:** `TICK_MS` must be between 1 and 60,000, checked before the conversion to a duration. Startup also rejects any config where `MaxSpeed × tick ≥ MAP_SIZE_M`, with one error naming both variables.
+
+**Why:** Each value is fine on its own; only the combination breaks. Checking the combination at startup is the fail-fast rule (D-016) applied across variables. The alternative, reflecting repeatedly until a target is back inside, would hide a configuration that makes no physical sense.
+
+---
+
+## D-032 · Every tick log line reports connection state and total time
+*2026-12-26 · Logging · Task 2 (QA finding)*
+
+**Context:** With NATS down at startup, the logs looked perfectly healthy: publishes were buffered and fast, and nothing said "disconnected".
+
+**Decision:** The tick line gains `connected` (true or false) and `tick_us` (step, marshal and publish together). Startup warns "nats not connected, retrying" if the first connection hasn't succeeded. The seed is logged as a string.
+
+**Why:** A log line should show whether the system is working, not just that the loop ran. `publish_us` only measures copying bytes into the client's buffer, so `tick_us` is the honest cost of a tick. The seed is a 64-bit number, and JavaScript, Grafana and Loki parse large JSON numbers as doubles and round anything above 2^53, so a copied seed would silently replay a different run. A tick while disconnected stays at INFO with `connected:false`, because nothing failed.
+
+---
+
+## D-033 · Shared simulation settings defined once
+*2026-12-26 · Config · Task 2 (QA finding)*
+
+**Decision:** `TICK_MS` and `MAP_SIZE_M` live in `.env` and are passed by Compose to every service that needs them, with the same defaults (1000 and 10000). Settings for a single service, like `TARGET_COUNT` and `WORLD_SEED`, sit in their own section of `.env.example`.
+
+**Why:** The sensors, fusion and the client all have to agree with `world-sim` about how big the map is and how often a tick happens. Per-service defaults would drift apart the first time one of them changed.
+
+---
+
+## D-034 · world-sim drops truth messages while NATS is down
+*2026-12-26 · Runtime · Task 2 (QA finding, owner decision)*
+
+**Context:** By default the NATS client buffers publishes while disconnected (up to 8 MB, about 2.5 hours of ticks) and sends the whole backlog on reconnect. In QA's test, a 3-second outage delivered 36 old ticks at once. Sensors would treat each one as "now", so fusion would see time jump.
+
+**Options:** (a) disable the buffer and drop ticks while disconnected; (b) keep buffering and have `sensor-node` discard stale truth; (c) keep only the latest message.
+
+**Decision:** (a). The reconnect buffer is disabled (`ReconnectBufSize(-1)`). While disconnected, `world-sim` skips publishing and logs the tick at INFO with `published:false`.
+
+**Why:** Each truth message is a complete snapshot, not a change, so the first message after reconnecting *is* the latest state, and (c) is what (a) already gives. An old snapshot carries no information worth catching up on. This also keeps stale-data handling out of `world-sim` and in the sensor-to-fusion link, where Phase 2 will design it deliberately.
+
+**Owner's note on operator expectations:** in a real COP, the operator wants the last known contact kept on screen with a TTL longer than a few seconds, because a single blip can matter even without follow-up data. That doesn't apply to the truth feed, which no operator sees, but it applies directly to tracks and detections. See the open questions below.
+
+---
+
+## D-035 · The tick loop never waits on the NATS client while disconnected
+*2026-12-26 · Runtime · Task 2 (developer finding)*
+
+**Context:** The outage test for D-034 showed the simulation freezing while NATS was down. In nats.go 1.56, each reconnect attempt holds the client's internal lock for up to 2 s while it dials, and both `nc.IsConnected()` and `nc.Publish()` wait on that lock. During a 4.5 s outage the world stepped 3 times instead of about 5, tick lines went missing, and two ticks went out with the same timestamp after reconnect, because Go's `time.Ticker` drops ticks a slow receiver misses.
+
+**Options:** (a) track connection state in an `atomic.Bool` set by the client's connect, disconnect and reconnect callbacks, and check only that flag in the tick loop; (b) move publishing to its own goroutine behind a channel that holds one message, so the tick loop never touches NATS at all.
+
+**Decision:** (a). The tick loop reads the flag and skips NATS entirely while disconnected. The `connected` log field comes from the flag.
+
+**Why:** It's about ten lines and easy to follow. There's still a tiny race: if the connection drops just after the flag is read, one publish can block once. That is acceptable for a simulator. (b) removes even that, at the cost of a goroutine and channel to reason about. The lesson for later services: never call a client library in a loop that must keep time, without knowing what locks it takes.
+
+---
+
+## Open questions (to decide when we get there)
+
+### Q-1 · How long should a track coast, and how does the map show it? (task 5)
+The spec starts a single unconfirmed detection as a tentative track at confidence 0.3, lowers confidence every tick without a hit, and deletes the track below 0.1 or after 10 s. With an aggressive decay, a lone blip disappears within a couple of seconds. The owner's COP point argues an operator should keep seeing the last known position of even a single blip for longer, probably faded. To decide: the decay rate per tick, whether tentative and confirmed tracks decay differently, the deletion TTL, and whether the client shows coasting tracks differently from tracks that were just updated. This is part of the owner's hand-written correlation logic.
+
+### Q-2 · Queue every detection, or keep only the latest per sensor? (Phase 2)
+Unlike truth, an old detection still carries information: something was there at that time. When the sensor-to-fusion link is lossy or disconnected, should sensors queue every detection message, keep only the latest per sensor, or keep a bounded window? And how should fusion use late detections: apply them at their own timestamp, or discard them past some age? This is part of the owner's hand-written Phase 2 work.
