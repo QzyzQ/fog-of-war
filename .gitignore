@@ -1,0 +1,31 @@
+# Local-only: spec and personal notes (never commit)
+notes/
+
+# Secrets
+.env
+*.env
+!.env.example
+
+# Claude Code per-user settings
+.claude/settings.local.json
+
+# Go
+*.test
+*.out
+/world-sim/world-sim
+/sensor-node/sensor-node
+
+# Java / Gradle
+.gradle/
+build/
+*.class
+
+# Node / Vite
+node_modules/
+dist/
+
+# Editors / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
