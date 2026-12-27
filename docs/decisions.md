@@ -137,3 +137,74 @@ These choices predate this log. Each needs a proper entry with options and reaso
 **Decision:** Author `QzyzQ`, email `29738177+QzyzQ@users.noreply.github.com`, set in this repo's git config only. The LICENSE copyright line also uses `QzyzQ`.
 
 **Why:** The noreply address keeps a personal email out of a public history, and GitHub still links every commit to my account. Hiring teams look at the GitHub profile, not raw `git log` author names, so setting my real name on the profile matters more than the commit name.
+
+---
+
+## D-013 · Pin exact image versions
+*2026-12-26 · Infra · Task 1*
+
+**Options:** `latest`, a major tag (`nats:2`, `postgres:16`), or an exact version (`nats:2.15.4-alpine`, `postgres:16.16-alpine`).
+
+**Decision:** Exact versions, on Alpine variants.
+
+**Why:** `latest` and major tags can change under you, so a fresh clone next month might pull a different server. Exact tags make the stack reproducible, and upgrades become deliberate one-line changes. Alpine images are smaller and pull faster. A digest pin (`@sha256:…`) would be stricter still, but it isn't worth the friction for a local dev stack.
+
+---
+
+## D-014 · Enable NATS's HTTP monitoring port
+*2026-12-26 · Infra · Task 1*
+
+**Decision:** Run NATS with `-m 8222`, which exposes `/healthz`, `/varz` (server stats) and `/connz` (connected clients).
+
+**Why:** It gives the healthcheck something real to probe. It also lets me see which services are connected while debugging, and it's what the Prometheus NATS exporter reads in Phase 3. JetStream (NATS's persistence layer) stays off: Phase 1 is fire-and-forget pub/sub, and Phase 2's loss handling is meant to be built by hand at the edges, not delegated to the broker.
+
+---
+
+## D-015 · Bind published ports to localhost only
+*2026-12-26 · Infra · Task 1*
+
+**Options:** `"4222:4222"` (listens on every network interface) or `"127.0.0.1:4222:4222"` (this machine only).
+
+**Decision:** Localhost only, for NATS and Postgres.
+
+**Why:** Docker's port publishing bypasses most host firewalls, so a plain `5432:5432` exposes Postgres to the whole LAN. Containers reach each other by service name (`nats`, `postgres`) on Compose's internal network, which publishing doesn't affect. Host ports exist only so I can use `nats`/`psql` from my own terminal.
+
+---
+
+## D-016 · Fail fast on missing secrets
+*2026-12-26 · Infra · Task 1*
+
+**Decision:** The Compose file reads Postgres credentials as `${VAR:?message}`, so `docker compose up` refuses to start without a `.env`, instead of silently using empty values.
+
+**Why:** An empty password either fails in a confusing way or creates an unprotected database. A clear error at startup is better, and it keeps to the spec's "never hard-coded" rule.
+
+---
+
+## D-017 · Healthchecks and restart policy from day one
+*2026-12-26 · Infra · Task 1*
+
+**Decision:** Both services get a healthcheck (NATS `/healthz`, Postgres `pg_isready`) and `restart: unless-stopped`.
+
+**Why:** Later services will use `depends_on: condition: service_healthy`, so they won't start before the broker and database are ready. That avoids the classic "fusion-service crashed because Postgres was still initializing" race. The healthchecks also map directly onto Kubernetes readiness probes in Phase 3.
+
+---
+
+## D-018 · Postgres healthcheck over TCP, not the Unix socket
+*2026-12-26 · Infra · Task 1 (QA finding)*
+
+**Context:** QA noticed that on a fresh volume, the Postgres image's entrypoint first runs a temporary server, reachable only through its Unix socket, to apply init settings. It then restarts the server for real. A plain `pg_isready` checks the socket, so it can report healthy during that window. A service waiting on `service_healthy` could then connect just as Postgres restarts and fail.
+
+**Decision:** Run the check as `pg_isready -h 127.0.0.1`, over TCP. TCP only opens on the real server.
+
+**Why:** "Healthy" should mean "other containers can connect now". This only bites on first start, which is exactly when a fresh clone gets tested.
+
+---
+
+## D-019 · Changing Postgres credentials requires resetting the volume
+*2026-12-26 · Infra · Task 1 (QA finding)*
+
+**Context:** `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` are applied only when the data volume is first initialized. If you edit `.env` later, Postgres keeps the old credentials, and services fail with authentication errors while the healthcheck still passes.
+
+**Decision:** Document it in the README (`docker compose down -v` to reset), and don't add tooling to rotate passwords.
+
+**Why:** The data is disposable simulation output, so wiping the volume is the simplest correct fix. Real credential rotation (`ALTER ROLE` plus a secrets manager) belongs to the AWS phase, if anywhere.
